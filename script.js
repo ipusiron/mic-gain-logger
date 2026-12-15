@@ -223,6 +223,7 @@
   // マイクの取得の試行（取り消し・時間切れに備える）
   const attemptGate = createAttemptGate();
   let connecting = false;
+  let pendingExport = null;
   let connectHintId = null;
 
   // 測定条件（1セッションに1つ。レコードは参照だけを持つ）
@@ -881,7 +882,7 @@
   }
 
   // 計測エンジンの組み立て。使えなければ false を返して簡易モードへ落ちる
-  async function setupWorklet() {
+  async function setupWorklet(token) {
     if (!audioCtx.audioWorklet || typeof audioCtx.audioWorklet.addModule !== 'function') {
       return false;
     }
@@ -889,7 +890,8 @@
 
     // ⚠ キャッシュ用の版番号を index.html とそろえる。付けないと、公開直後に
     //    古いワークレットと新しい logic.js が組み合わさることがある
-    await audioCtx.audioWorklet.addModule('./worklet/meter-processor.js?v=3.10');
+    await audioCtx.audioWorklet.addModule('./worklet/meter-processor.js?v=3.11');
+    if (!attemptGate.isCurrent(token)) return false;
     workletNode = new AudioWorkletNode(audioCtx, 'meter-processor', {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -954,6 +956,7 @@
 
   async function start() {
     if (running || connecting) return;
+    cancelExport();
 
     // この試行の世代番号。取り消されたら以降の処理をすべて捨てる
     const token = attemptGate.begin();
@@ -997,13 +1000,13 @@
         video: false
       });
       const outcome = await raceWithTimeout(attempt, CONNECT_TIMEOUT_MS);
-      clearConnectHint();
 
       if (!attemptGate.isCurrent(token)) {
         // すでに取り消されている。遅れて届いたストリームは捨てる
         discardStream(attempt);
         return;
       }
+      clearConnectHint();
       if (outcome.timedOut) {
         discardStream(attempt);
         cancelConnect('status.timeout', 'err', { sec: Math.round(CONNECT_TIMEOUT_MS / 1000) });
@@ -1011,13 +1014,6 @@
       }
       if (outcome.error) throw outcome.error;
       mediaStream = outcome.value;
-      finishConnecting();
-
-      // デバイス喪失の監視（記録中に切断されたら止める）
-      deviceLoss = null;
-      deviceMuted = false;
-      closeNotice();   // 前のセッションの開閉を持ち越さない
-      attachTrackWatch(mediaStream);
 
       // 新しいAudioContextを作成
       audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -1027,19 +1023,31 @@
       sourceNode = audioCtx.createMediaStreamSource(mediaStream);
       sourceNode.connect(analyser);
 
-      // seq の起点。前のセッションの続きから振る（1つのCSVの中で0へ戻さない）
-      seqBase = seqMax + 1;
-      seqCounter = 0;
-
-      // 記録はオーディオスレッドへ。使えない環境は簡易モードへ落とす
-      lastIntervalSec = currentIntervalSec();
-      engineMode = ENGINE_FALLBACK;
+      // 準備中も停止を受け付ける。前の記録の表示は、次の開始が確定するまで保つ。
+      let ready = false;
       try {
-        if (await setupWorklet()) engineMode = ENGINE_WORKLET;
+        ready = await setupWorklet(token);
       } catch (workletErr) {
+        if (!attemptGate.isCurrent(token)) return;
         console.warn('AudioWorklet could not be loaded; running in fallback mode', workletErr);
         workletNode = null;
       }
+      if (!attemptGate.isCurrent(token)) return;
+      if (!mediaStream.getAudioTracks().some(track => track.readyState !== 'ended')) {
+        cancelConnect('status.deviceLost', 'err');
+        await cleanup();
+        return;
+      }
+      finishConnecting();
+      deviceLoss = null;
+      deviceMuted = false;
+      closeNotice();
+      attachTrackWatch(mediaStream);
+      seqBase = seqMax + 1;
+      seqCounter = 0;
+      lastIntervalSec = currentIntervalSec();
+      if (ready) engineMode = ENGINE_WORKLET;
+      else engineMode = ENGINE_FALLBACK;
       // 測定条件を1セッションぶん記録する（CSV の列は増やさない）。
       // 要求した制約ではなく、track.getSettings() の実値を残すのが要点である
       sessionMeta = captureSessionMeta();
@@ -1072,7 +1080,6 @@
       setStatus('status.measuring', 'ok');
       animate();
     } catch (err) {
-      console.error(err);
       
       // パーミッション関連のエラーの場合、特別なメッセージを表示
       if (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError') {
@@ -1081,6 +1088,7 @@
         setStatus('status.notFound', 'err');
       } else {
         // メッセージはブラウザーから来る文字列なので、辞書に入れずにそのまま出す
+        console.error(err);
         setStatus('status.error', 'err', { message: String(err.message || err) });
       }
       
@@ -1096,6 +1104,7 @@
     // 接続中なら、記録の停止ではなく取得の取り消しとして扱う
     if (connecting) {
       cancelConnect('status.canceled');
+      await cleanup();
       return;
     }
     if (!running) return;
@@ -1108,13 +1117,9 @@
       rafId = null;
     }
     
-    // 少し遅延を入れてからクリーンアップ（ブラウザーの状態更新を待つ）
-    setTimeout(async () => {
-      await cleanup();
-    }, 100);
-    
     setRunButtons(true);
     updateButtonStates(); // 停止時にボタン状態を更新
+    await cleanup();
   }
 
   async function cleanup() {
@@ -1162,13 +1167,15 @@
     // AudioContextを最後にクローズ
     if (audioCtx) {
       try {
-        if (audioCtx.state !== 'closed') {
-          await audioCtx.close();
+        // 古い close() が完了したときに、新しい接続の参照を消さない。
+        const closing = audioCtx;
+        audioCtx = null;
+        if (closing.state !== 'closed') {
+          await closing.close();
         }
       } catch (e) {
         console.warn('Could not close the AudioContext', e);
       }
-      audioCtx = null;
     }
   }
 
@@ -1264,16 +1271,36 @@
     };
   }
 
+  function cancelExport() {
+    pendingExport = null;
+    exportBtn.removeAttribute('aria-busy');
+  }
+
   async function exportCSV() {
+    if (running || connecting || pendingExport) return;
     if (!logs.length) {
       setStatus('status.noLogs', 'warn');
       return;
     }
+    const request = {};
+    pendingExport = request;
+    exportBtn.setAttribute('aria-busy', 'true');
+    try {
+      await writeCSV(request);
+    } catch {
+      if (pendingExport === request) setStatus('status.exportFailed', 'err');
+    } finally {
+      if (pendingExport === request) cancelExport();
+    }
+  }
+
+  async function writeCSV(request) {
     // A列 timestamp・B列 dbfs は動かさない（READMEのExcel手順がこれを前提にしている）
     //
     // ハッシュは記録中に計算済みである。ここでは計算し直さず、待って集めるだけ。
     // 計算し直すと、起点と同じ理由で「書き出すたびに値が変わる」余地が戻る
     await hashChain.settled();
+    if (pendingExport !== request) return;
 
     const extra = csvTrailerExtraOf();
     const hashes = hashChain.hashes(logs);
@@ -1283,6 +1310,7 @@
     const trailerHash = hashes
       ? await hashChain.sealTrailer(csvTrailerLines(logs, extra))
       : null;
+    if (pendingExport !== request) return;
     // 鎖が作れなかった記録では、ヘッダーで方式を名乗らない（列も空になる）
     const meta = hashes
       ? hashChain.meta
@@ -1297,14 +1325,17 @@
     });
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url;
-    a.download = csvFileName(new Date());
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const url = URL.createObjectURL(blob);
+    try {
+      a.href = url;
+      a.download = csvFileName(new Date());
+      document.body.appendChild(a);
+      a.click();
+    } finally {
+      a.remove();
+      URL.revokeObjectURL(url);
+    }
 
     setStatus('status.exported', 'ok', { count: logs.length });
   }
@@ -1320,6 +1351,7 @@
   //    グラフの点は pushRecord で CSV の行と同じ源から積んでいるので、母集団も同じである
   function resetAllStats() {
     if (running || connecting) return;
+    cancelExport();
     resetStats();
     logs.length = 0;
     seqCounter = 0;
@@ -1356,7 +1388,7 @@
     const menuHadFocus = !!moreMenuEl && moreMenuEl.contains(document.activeElement);
 
     // CSV書き出しボタンは記録停止中かつログが存在する場合のみ有効
-    exportBtn.disabled = running || logs.length === 0;
+    exportBtn.disabled = running || connecting || logs.length === 0;
 
     // リセットも記録を止めてから（接続中も押させない）。ログが無ければ押せない
     resetBtn.disabled = running || connecting || logs.length === 0;
