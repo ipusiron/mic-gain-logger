@@ -997,6 +997,112 @@ function fakeAudioEnv() {
 
 const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(r => setImmediate(r)); };
 
+// 許可・モジュール読込・書き出しを保留し、操作の順番と画面の表示を両方確かめる。
+test('接続準備中の停止で入力を解放し、遅れた読込が取り消し表示を上書きしない', async () => {
+  const { env } = fakeAudioEnv();
+  const stream = await env.mediaDevices.getUserMedia();
+  let finish;
+  env.AudioContext = class extends env.AudioContext {
+    constructor() {
+      super();
+      this.audioWorklet = { addModule: () => new Promise(resolve => { finish = resolve; }) };
+    }
+  };
+  env.AudioWorkletNode = class { constructor() { throw new Error('late worklet'); } };
+  const { doc } = openPage({ search: '?lang=ja', env });
+  doc.getElementById('startBtn').click();
+  await settle();
+  assert.equal(typeof finish, 'function');
+  doc.getElementById('stopBtn').click();
+  const stopped = stream.getTracks()[0].readyState;
+  finish();
+  await settle();
+  doc.getElementById('langToggle').click();
+  assert.equal(stopped, 'ended');
+  assert.equal(doc.getElementById('status').textContent, M.t('en', 'status.canceled'));
+  assert.equal(doc.getElementById('startBtn').hidden, false);
+  assert.equal(doc.getElementById('count').textContent, '0');
+});
+
+test('取り消した許可待ちが後から完了しても、次の許可案内を消さない', async () => {
+  const { env } = fakeAudioEnv();
+  const stream = await env.mediaDevices.getUserMedia();
+  const requests = [];
+  const timers = new Map();
+  let id = 0;
+  env.mediaDevices.getUserMedia = () => new Promise(resolve => requests.push(resolve));
+  env.setTimeout = (fn, ms) => { timers.set(++id, { fn, ms }); return id; };
+  env.clearTimeout = token => timers.delete(token);
+  const { doc } = openPage({ search: '?lang=ja', env });
+  doc.getElementById('startBtn').click();
+  doc.getElementById('stopBtn').click();
+  doc.getElementById('startBtn').click();
+  requests[0](stream);
+  await settle();
+  assert.equal(stream.getTracks()[0].readyState, 'ended');
+  for (const timer of timers.values()) if (timer.ms === logic.CONNECT_HINT_MS) timer.fn();
+  assert.equal(doc.getElementById('status').textContent, M.t('ja', 'status.promptHint'));
+  doc.getElementById('stopBtn').click();
+});
+
+function exportPage() {
+  const audio = fakeAudioEnv();
+  const saved = [];
+  const revoked = [];
+  Object.assign(audio.env, {
+    Blob,
+    URL: {
+      createObjectURL(blob) { saved.push(blob); return 'blob:example'; },
+      revokeObjectURL(url) { revoked.push(url); }
+    }
+  });
+  const { doc } = openPage({ search: '?lang=ja', env: audio.env });
+  return { audio, saved, revoked, doc, get: id => doc.getElementById(id) };
+}
+
+test('リセットで未完了のCSV書き出しを取り消し、空のファイルや完了表示を出さない', async () => {
+  const { audio, saved, get } = exportPage();
+  get('startBtn').click();
+  await settle();
+  audio.frame(1100);
+  get('stopBtn').click();
+  assert.equal(get('count').textContent, '1');
+  get('exportBtn').click();
+  get('resetBtn').click();
+  await settle();
+  assert.equal(saved.length, 0);
+  assert.equal(get('status').textContent, M.t('ja', 'status.reset'));
+});
+
+test('書き出しの連打は1件だけ保存し、失敗時は一時URLを解放して再試行できる', async () => {
+  const { audio, saved, revoked, get, doc } = exportPage();
+  get('startBtn').click();
+  await settle();
+  audio.frame(1100);
+  get('stopBtn').click();
+  get('exportBtn').click();
+  get('exportBtn').click();
+  await settle();
+  assert.equal(saved.length, 1);
+  const original = doc.createElement.bind(doc);
+  doc.createElement = tag => {
+    const node = original(tag);
+    if (tag === 'a') node.click = () => { throw new Error('unavailable'); };
+    return node;
+  };
+  get('exportBtn').click();
+  await settle();
+  assert.equal(get('exportBtn').disabled, false);
+  assert.equal(get('count').textContent, '1');
+  assert.equal(revoked.length, 2);
+  get('langToggle').click();
+  assert.equal(get('status').textContent, M.t('en', 'status.exportFailed'));
+  doc.createElement = original;
+  get('exportBtn').click();
+  await settle();
+  assert.equal(get('status').textContent, M.t('en', 'status.exported', { count: 1 }));
+});
+
 test('script.js：記録して止めたあとに切り替えても、計測エンジン・記録の穴・注意書きを新しい言語で描き直し、記録は変わらない', async () => {
   const audio = fakeAudioEnv();
   const page = openPage({ search: '?lang=ja', languages: ['ja-JP'], env: audio.env });
